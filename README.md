@@ -24,14 +24,17 @@ not just caution for its own sake.
 User requirement (workflow_dispatch input, or POST /generate directly)
                     │
                     ▼
-        service/corpus.py: keyword-match retrieval against a small seed
-        corpus of GCP resource types + their CEL-addressable fields
+        Gemini gets two tools (types.Tool in main.py) backed by
+        gcp_schema.py's LIVE calls to Google's public Discovery API:
+          - list_resource_schemas(service)
+          - get_schema_fields(service, schema_name)
+        and decides FOR ITSELF, across as many calls as it needs (max 6),
+        which service/resource/field actually apply — nothing is prefetched
+        or handed to it in advance (see "Where the AI actually is" below)
                     │
                     ▼
-        Gemini decides: which resource_type applies, and writes the CEL
-        condition + action_type + a compliant/non-compliant example itself
-        (the corpus supplies field SCHEMAS only, never a paired condition —
-        see "How this stays dynamic" below)
+        Once confident, Gemini stops calling tools and returns the CEL
+        condition + action_type + a compliant/non-compliant example
                     │
                     ▼
         service/cel_validate.py: compiles the condition with a real CEL
@@ -41,9 +44,9 @@ User requirement (workflow_dispatch input, or POST /generate directly)
    discriminates correctly   doesn't (or fails to parse)
         │                         │
    render Terraform          feed the specific error back to Gemini,
-   (custom_constraint.tf +   retry (max 2), then give up with a clear
-    test_fixtures.tf)        error if still failing
-        │
+   (custom_constraint.tf +   retry (max 2, each re-running the full
+    test_fixtures.tf)        explore-then-generate loop) — give up with a
+        │                    clear error if still failing
         ▼
 scripts/generate_and_open_pr.py commits both files under
 generated-policies/<slug>/ and opens a PR — never auto-merged
@@ -55,20 +58,36 @@ Registry). `scripts/` — calls the deployed service and turns its response into
 the git/GitHub-API pattern from `gcp-self-healing-ci-agent`. `generated-policies/` — where
 output lands; empty until the workflow runs.
 
-## How this stays dynamic (not a lookup table)
+## Where the AI actually is (and where it isn't)
 
-The obvious way to build this wrong: hardcode `{resource_type: known-good condition}` pairs
-and have Gemini pick one. That's a switch statement wearing an LLM costume, and it can never
-handle a requirement outside the mapping. Instead:
+`gcp_schema.py`'s Discovery API calls are plain HTTP — that part is retrieval, not AI, same as
+a vector-DB lookup in any RAG system isn't AI either. What makes this a real generation problem
+rather than a scraper with extra steps:
 
-- `service/corpus.py` holds only **field schemas** (`resource.settings.ipConfiguration.requireSsl`
-  is a `bool`, etc.) — never a condition paired with a use case.
-- Gemini has to decide which resource type even applies to the requirement, then compose the
-  CEL expression itself. Try a requirement whose resource/field combo isn't a common example in
-  GCP's own docs (a GKE node pool taint, a Cloud Run concurrency limit) and check whether it
-  still reasons out a plausible condition instead of defaulting to whatever's in the corpus.
-- The thing that's actually checked mechanically is the **condition's logic**, via
-  `cel_validate.py` — not "does this look like a known-good answer."
+- **Deciding what to look up at all.** Nothing tells Gemini which of GCP's ~100+ services or
+  which of a service's ~100+ real schema names (Cloud SQL alone has 137) applies to a free-text
+  requirement — it has to figure that out and drive its own exploration via the tool calls,
+  the same pattern `query_costs` uses in `gcp-cost-finops-agent`, just applied to schema
+  discovery instead of a BigQuery lookup.
+- **Composing the condition.** Real GCP field names are often deeply nested and non-obviously
+  related to plain-English phrasing ("require SSL" → `settings.ipConfiguration.requireSsl`,
+  three levels deep, out of dozens of sibling fields) — turning that into syntactically and
+  semantically correct CEL is generation, not lookup.
+- **Self-correction.** On a validation failure, the specific CEL/logic error is fed back and
+  Gemini re-explores and rewrites — not a blind retry of the same output.
+
+What's deliberately *not* AI: the CEL evaluation (`cel_validate.py`, a real interpreter), the
+Discovery fetches (`gcp_schema.py`, plain HTTP), the Terraform rendering (string templates), and
+the PR mechanics (`scripts/`). Keeping those mechanical instead of asking Gemini to "evaluate
+whether this condition is correct" is the actual point — the same split every other project in
+this series makes between "the one decision that needs language understanding" and everything
+around it that a computer already does more reliably.
+
+One thing this doesn't fully close: a live discovery lookup catching a hallucinated field name
+verified the field *exists*, but a wrong condition **logic** built from real fields still only
+gets caught by `cel_validate.py`'s self-consistency check against Gemini's own fixtures — there's
+no independent ground truth for "is this actually what the requirement meant." That's exactly
+why this only ever opens a PR for a human to read, never applies anything.
 
 ## One-time setup
 
@@ -151,10 +170,23 @@ without either project needing to change.
 
 ## Known rough edges
 
-- **Corpus is a seed set, not a catalog** (see `service/corpus.py`'s header) — six resource
-  types with field paths from general API knowledge, not a live schema pull. Expand it, and
-  verify field paths against GCP's current "Custom constraints CEL reference" before trusting
-  output for anything beyond this project.
+- **JSON mode and function calling don't combine.** Vertex AI's Gemini API doesn't support
+  `response_mime_type="application/json"` in the same call as `tools` — JSON mode forces
+  text-only output with no `function_call` parts. So exploration turns run in plain-text mode
+  with tools enabled, and the final answer is requested as JSON via explicit prompt instruction
+  instead of enforced response format, then parsed defensively (`strip_json_fences`) since
+  nothing mechanically stops a stray ```` ```json ```` fence. Re-verify this constraint against
+  whatever `google-genai` version `requirements.txt` resolves to — it wasn't tested against a
+  live Vertex AI call in this environment (no GCP credentials available while building this),
+  only the Discovery API calls in `gcp_schema.py` were.
+- **Live dependency on googleapis.com's Discovery API being reachable** from wherever Cloud Run
+  runs — no local fallback if it's down. It's Google's own infrastructure serving its own API
+  metadata, so this is a low-risk dependency, but it's a new one this design takes on that the
+  static-corpus version didn't have.
+- **Cost/latency**: worst case is `(MAX_RETRIES + 1) × (MAX_TOOL_CALLS + 1)` ≈ 21 Gemini calls
+  for one `/generate` request if it keeps failing validation and exploring right up to budget
+  each time. Fine for a demo; worth tightening (e.g. a shared exploration budget across retries
+  instead of a fresh one each time) before real use.
 - **Example HCL vs. validated JSON fixture can drift.** The CEL interpreter only checks
   `compliant_fixture_json` / `noncompliant_fixture_json` (the JSON shape `resource.` actually
   binds to) — the human-readable `compliant_resource_hcl` / `noncompliant_resource_hcl` blocks

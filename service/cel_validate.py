@@ -11,6 +11,11 @@ version requirements.txt resolves to if celpy's API has since moved.
 
 import celpy
 
+# GCP's own limit on a custom constraint's condition string. Cheap and
+# deterministic to check locally instead of finding out from a rejected API
+# call later. https://cloud.google.com/resource-manager/docs/organization-policy/creating-managing-custom-constraints
+MAX_CONDITION_LENGTH = 1000
+
 
 class ValidationError(Exception):
     pass
@@ -36,6 +41,12 @@ def check_condition(
     failure. Returns None (silently) if the condition and both fixtures are
     self-consistent.
     """
+    if len(condition) > MAX_CONDITION_LENGTH:
+        raise ValidationError(
+            f"condition is {len(condition)} characters, over GCP's {MAX_CONDITION_LENGTH}-"
+            f"character limit for custom constraints. Shorten it."
+        )
+
     env = celpy.Environment()
     try:
         ast = env.compile(condition)
