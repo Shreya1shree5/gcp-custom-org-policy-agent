@@ -1,0 +1,47 @@
+name: Generate Custom Org Policy
+
+# Triggered by a text box (workflow_dispatch input), not a repo event - this
+# project's whole point is "user gives a requirement," so the trigger itself
+# is the requirement. No Workload Identity Federation needed here: unlike
+# the IaC Review Agent's caller, this workflow never runs Terraform or talks
+# to GCP directly, it only calls the already-deployed generator service over
+# HTTPS with a shared token, same as post_review.py does.
+on:
+  workflow_dispatch:
+    inputs:
+      requirement:
+        description: "Plain-English org policy requirement, e.g. 'require SSL on all Cloud SQL instances'"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install script dependencies
+        run: pip install requests
+
+      - name: Generate policy and open PR
+        # Deliberately run from repo root, not scripts/ - the script writes
+        # to generated-policies/<slug>/ and shells out to git, both resolved
+        # relative to cwd. Python still finds the sibling gh_api/git_ops
+        # imports regardless, since it adds the script's own directory (not
+        # cwd) to sys.path.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GENERATE_AGENT_URL: ${{ vars.GENERATE_AGENT_URL }}
+          GENERATE_TOKEN: ${{ secrets.GENERATE_TOKEN }}
+          BASE_BRANCH: ${{ github.ref_name }}
+        run: python scripts/generate_and_open_pr.py "${{ inputs.requirement }}"

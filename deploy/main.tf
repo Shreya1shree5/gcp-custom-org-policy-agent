@@ -1,0 +1,86 @@
+terraform {
+  required_providers {
+    google = {
+      source  = "hashicorp/google"
+      version = "~> 5.0"
+    }
+  }
+}
+
+provider "google" {
+  project = var.project_id
+  region  = var.region
+}
+
+resource "google_project_service" "run" {
+  service            = "run.googleapis.com"
+  disable_on_destroy = false
+}
+
+resource "google_project_service" "aiplatform" {
+  service            = "aiplatform.googleapis.com"
+  disable_on_destroy = false
+}
+
+resource "google_project_service" "artifactregistry" {
+  service            = "artifactregistry.googleapis.com"
+  disable_on_destroy = false
+}
+
+resource "google_artifact_registry_repository" "generator_agent" {
+  location      = var.region
+  repository_id = "custom-org-policy-agent"
+  format        = "DOCKER"
+  depends_on    = [google_project_service.artifactregistry]
+}
+
+resource "google_service_account" "generator_agent" {
+  account_id   = "custom-org-policy-agent"
+  display_name = "Custom Org Policy Generator runtime service account"
+}
+
+resource "google_project_iam_member" "vertex_user" {
+  project = var.project_id
+  role    = "roles/aiplatform.user"
+  member  = "serviceAccount:${google_service_account.generator_agent.email}"
+}
+
+resource "google_cloud_run_v2_service" "generator_agent" {
+  name     = var.service_name
+  location = var.region
+
+  template {
+    service_account = google_service_account.generator_agent.email
+
+    containers {
+      image = var.image
+
+      env {
+        name  = "GCP_PROJECT_ID"
+        value = var.project_id
+      }
+      env {
+        name  = "GCP_LOCATION"
+        value = var.vertex_location
+      }
+      env {
+        name  = "GENERATE_TOKEN"
+        value = var.generate_token
+      }
+    }
+  }
+
+  depends_on = [google_project_service.run, google_project_service.aiplatform]
+}
+
+# MVP ONLY: allows unauthenticated calls, relying on the app-level
+# X-Generate-Token check for access control. Harden this before any real use
+# - restrict roles/run.invoker to a specific principal (e.g. the same
+# Workload Identity Federation-bound identity the calling workflow uses) and
+# drop the shared-secret check entirely. See README "Hardening" section.
+resource "google_cloud_run_v2_service_iam_member" "invoker" {
+  name     = google_cloud_run_v2_service.generator_agent.name
+  location = var.region
+  role     = "roles/run.invoker"
+  member   = "allUsers"
+}
