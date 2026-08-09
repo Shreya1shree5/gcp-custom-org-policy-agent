@@ -46,4 +46,10 @@ jobs:
           GENERATE_AGENT_URL: ${{ vars.GENERATE_AGENT_URL }}
           GENERATE_TOKEN: ${{ secrets.GENERATE_TOKEN }}
           BASE_BRANCH: ${{ github.ref_name }}
+          # Optional: only set these two if you've also deployed
+          # gcp-iac-review-agent and want its second opinion folded into
+          # every generated PR. Left unset, generate_and_open_pr.py's
+          # get_review() just skips this step - nothing breaks.
+          REVIEW_AGENT_URL: ${{ vars.REVIEW_AGENT_URL }}
+          REVIEW_TOKEN: ${{ secrets.REVIEW_TOKEN }}
         run: python scripts/generate_and_open_pr.py "${{ inputs.requirement }}"

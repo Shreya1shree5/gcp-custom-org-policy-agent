@@ -7,6 +7,18 @@ inside the Cloud Run service (service/main.py) before this script ever runs -
 this script's only job is turning an already-validated response into a
 reviewable PR. It never applies anything.
 
+Optionally composes with gcp-iac-review-agent (a separate project/repo) for
+a second AI opinion, if REVIEW_AGENT_URL/REVIEW_TOKEN are configured - see
+get_review(). Deliberately NOT a second GitHub Actions workflow triggered on
+pull_request: a PR opened via the default GITHUB_TOKEN (which is what
+gh_api.create_pull_request uses) doesn't trigger other pull_request-triggered
+workflows in the same repo, by GitHub's own design (recursion guard) - a
+separate workflow file would have silently never fired. Folding the review
+into this same run sidesteps that entirely, and also avoids needing a real
+`terraform plan` (confirmed live: even a pure resource-creation plan requires
+real GCP credentials this script doesn't have) - it sends the generated HCL
+directly as the review input instead.
+
 Usage: python scripts/generate_and_open_pr.py "<requirement text>"
 """
 
@@ -26,6 +38,34 @@ def require_env(name: str) -> str:
         print(f"Missing required environment variable: {name}", file=sys.stderr)
         sys.exit(1)
     return value
+
+
+def get_review(plan_text: str) -> str | None:
+    """Optional second opinion from gcp-iac-review-agent's already-deployed
+    service. Returns None (not an error) if REVIEW_AGENT_URL/REVIEW_TOKEN
+    aren't set - this script works standalone without that integration.
+    A configured-but-failing review degrades the same way (prints a warning,
+    returns None) rather than failing the whole PR: the review is a bonus,
+    not something the actual deliverable (the validated policy PR) should
+    depend on.
+    """
+    agent_url = os.environ.get("REVIEW_AGENT_URL")
+    review_token = os.environ.get("REVIEW_TOKEN")
+    if not agent_url or not review_token:
+        return None
+
+    try:
+        resp = requests.post(
+            f"{agent_url.rstrip('/')}/review",
+            headers={"X-Review-Token": review_token, "Content-Type": "application/json"},
+            json={"plan": plan_text},
+            timeout=60,
+        )
+        resp.raise_for_status()
+        return resp.json()["summary"]
+    except requests.RequestException as e:
+        print(f"Second-opinion review unavailable, continuing without it: {e}", file=sys.stderr)
+        return None
 
 
 def slugify(constraint_name: str) -> str:
@@ -78,24 +118,33 @@ def main() -> None:
 
     git_ops.push(branch)
 
-    body = "\n".join(
-        [
-            "Generated from this requirement:",
+    review_summary = get_review(result["constraint_hcl"])
+
+    body_lines = [
+        "Generated from this requirement:",
+        "",
+        f"> {requirement}",
+        "",
+        f"**Constraint:** `{constraint_name}` ({result['action_type']})",
+        f"**Resource types:** {', '.join(result['resource_types'])}",
+        "",
+        "The CEL condition in `custom_constraint.tf` was checked with a real CEL "
+        "interpreter against a compliant and a non-compliant example fixture "
+        "(`test_fixtures.tf`) before this PR was opened - it discriminates the two "
+        "correctly. This was **not** auto-applied to any organization; review the "
+        "condition and both examples before merging, and confirm the example HCL "
+        "actually matches the fixture the condition was validated against (see the "
+        "comment at the top of `test_fixtures.tf`).",
+    ]
+    if review_summary:
+        body_lines += [
             "",
-            f"> {requirement}",
+            "---",
+            "### Second opinion from gcp-iac-review-agent",
             "",
-            f"**Constraint:** `{constraint_name}` ({result['action_type']})",
-            f"**Resource types:** {', '.join(result['resource_types'])}",
-            "",
-            "The CEL condition in `custom_constraint.tf` was checked with a real CEL "
-            "interpreter against a compliant and a non-compliant example fixture "
-            "(`test_fixtures.tf`) before this PR was opened - it discriminates the two "
-            "correctly. This was **not** auto-applied to any organization; review the "
-            "condition and both examples before merging, and confirm the example HCL "
-            "actually matches the fixture the condition was validated against (see the "
-            "comment at the top of `test_fixtures.tf`).",
+            review_summary,
         ]
-    )
+    body = "\n".join(body_lines)
     pr_url = gh_api.create_pull_request(
         branch=branch,
         base=base_branch,

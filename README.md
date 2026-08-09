@@ -161,12 +161,36 @@ Note this repo's root `variables.tf` declares `org_id` (referenced as `var.org_i
 generated constraint) so `generated-policies/` is real, `terraform validate`-able Terraform on
 its own — a repo that already has its own `org_id` variable wouldn't need that root file.
 
-## Shipping this as a tool for other agents
+## Composing with gcp-iac-review-agent (optional)
 
-`POST /generate` is the actual integration surface — everything else (the workflow, the PR
-script) is one caller. `gcp-iac-review-agent` could call this service directly and hand the
-PR it opens straight to that reviewer for a second opinion before a human ever looks at it,
-without either project needing to change.
+`scripts/generate_and_open_pr.py` can call `gcp-iac-review-agent`'s already-deployed Cloud Run
+service for a second AI opinion, folded straight into the PR body under its own heading, before
+a human ever looks at it. It's entirely optional and additive — leave it unconfigured and
+`generate_and_open_pr.py`'s `get_review()` just returns `None` silently; a configured-but-failing
+review degrades the same way (a warning, not a crash) rather than blocking the actual deliverable.
+
+To turn it on, deploy `gcp-iac-review-agent` (see that project's README) and add two more values
+to *this* repo's `Settings > Secrets and variables > Actions`:
+
+**Variables**: `REVIEW_AGENT_URL` — that project's `service_url` output.
+**Secrets**: `REVIEW_TOKEN` — the token it was deployed with.
+
+This is deliberately **not** a second GitHub Actions workflow triggered on `pull_request:
+paths: generated-policies/**`, even though that sounds like the more obvious design — two things
+rule it out:
+
+1. A PR opened via the default `GITHUB_TOKEN` (what `gh_api.create_pull_request` uses) does not
+   trigger other `pull_request`-triggered workflows in the same repo — GitHub suppresses that
+   specifically to prevent recursive workflow chains. A second workflow file would have looked
+   correct and simply never fired, the same class of silent failure as this project's own
+   workflow-discovery issue during initial setup.
+2. Getting `gcp-iac-review-agent` a real `terraform plan` to review would need actual GCP
+   credentials in that second workflow (verified locally while building this: even a plan for a
+   brand-new resource with no existing state requires the `google` provider to authenticate —
+   it doesn't only need credentials on refresh). Instead, the generated HCL is sent to
+   `iac-review-agent`'s `/review` endpoint directly as the "plan" text — its prompt doesn't
+   require the input to literally be `terraform plan` output, and Gemini reviews a raw resource
+   block just as well.
 
 ## Known rough edges
 
