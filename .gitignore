@@ -7,3 +7,6 @@ __pycache__/
 .venv/
 venv/
 .env
+
+# Personal study material, not part of the project itself
+handbook/
