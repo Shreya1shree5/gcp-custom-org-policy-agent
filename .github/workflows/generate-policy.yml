@@ -1,5 +1,7 @@
 name: Generate Custom Org Policy
 
+# (No functional change on this line - re-pushing this file to force GitHub
+# to (re-)discover it as a workflow; it wasn't registering via the API.)
 # Triggered by a text box (workflow_dispatch input), not a repo event - this
 # project's whole point is "user gives a requirement," so the trigger itself
 # is the requirement. No Workload Identity Federation needed here: unlike
