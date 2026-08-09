@@ -20,9 +20,11 @@ scripts/generate_and_open_pr.py to commit and open as a PR for human review.
 import json
 import os
 import re
+import time
 
 from fastapi import FastAPI, Header, HTTPException
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel
 
@@ -46,6 +48,17 @@ MAX_RETRIES = 2
 # to an answer. If exhausted, one final untooled call forces a best-effort
 # answer with whatever's been gathered so far.
 MAX_TOOL_CALLS = 6
+
+# Same Vertex AI requests-per-minute quota wall gcp-self-healing-ci-agent's
+# llm.py already had to handle on new/low-usage GCP projects - the tool-
+# calling loop here makes it worse than a single-shot call would, since one
+# /generate request can trigger several sequential Gemini calls. Kept modest
+# (not self-healing-ci-agent's 5-retry/20s-base batch-job tuning) since this
+# is a synchronous HTTP request with a real client waiting, not a background
+# job - deploy/main.tf's Cloud Run timeout is raised accordingly, but there's
+# still a ceiling on how long any one request can reasonably block.
+GEMINI_MAX_RETRIES = 4
+GEMINI_BACKOFF_BASE_SECONDS = 8
 
 REQUIRED_KEYS = [
     "name",
@@ -193,6 +206,24 @@ def strip_json_fences(text: str) -> str:
     return text.strip()
 
 
+def _call_gemini(contents: list, config: types.GenerateContentConfig | None = None):
+    kwargs = {"model": MODEL_NAME, "contents": contents}
+    if config is not None:
+        kwargs["config"] = config
+
+    for attempt in range(1, GEMINI_MAX_RETRIES + 1):
+        try:
+            return client.models.generate_content(**kwargs)
+        except genai_errors.ClientError as e:
+            is_quota_error = "RESOURCE_EXHAUSTED" in str(e)
+            if not is_quota_error or attempt == GEMINI_MAX_RETRIES:
+                raise
+            wait = GEMINI_BACKOFF_BASE_SECONDS * attempt
+            print(f"  quota hit (attempt {attempt}/{GEMINI_MAX_RETRIES}), backing off {wait}s...")
+            time.sleep(wait)
+    raise RuntimeError("unreachable")
+
+
 def explore_and_generate(prompt: str) -> str:
     """Runs the tool-calling loop until Gemini stops requesting function
     calls and returns final text, executing each requested call for real
@@ -202,11 +233,7 @@ def explore_and_generate(prompt: str) -> str:
     contents = [types.Content(role="user", parts=[types.Part(text=prompt)])]
 
     for _ in range(MAX_TOOL_CALLS):
-        response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=contents,
-            config=types.GenerateContentConfig(tools=[TOOLS]),
-        )
+        response = _call_gemini(contents, config=types.GenerateContentConfig(tools=[TOOLS]))
         candidate_content = response.candidates[0].content
         part = candidate_content.parts[0]
 
@@ -225,7 +252,7 @@ def explore_and_generate(prompt: str) -> str:
         )
 
     contents.append(types.Content(role="user", parts=[types.Part(text=FORCE_FINAL_ANSWER_NOTE)]))
-    final = client.models.generate_content(model=MODEL_NAME, contents=contents)
+    final = _call_gemini(contents)
     return final.text
 
 

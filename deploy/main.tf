@@ -51,6 +51,12 @@ resource "google_cloud_run_v2_service" "generator_agent" {
 
   template {
     service_account = google_service_account.generator_agent.email
+    # Default (300s) doesn't leave much room for main.py's Gemini quota
+    # backoff (GEMINI_MAX_RETRIES/GEMINI_BACKOFF_BASE_SECONDS) across a
+    # multi-call tool-use loop plus validation retries. Cloud Run v2 allows
+    # up to 3600s; 540s is a middle ground, not a guarantee every worst-case
+    # retry sequence fits - see that constant's comment in main.py.
+    timeout = "540s"
 
     containers {
       image = var.image
