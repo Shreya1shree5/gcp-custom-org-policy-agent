@@ -5,10 +5,23 @@ more reliable than reimplementing commits over the Contents API.
 """
 
 import subprocess
+import sys
 
 
 def run(*args: str) -> str:
-    result = subprocess.run(args, capture_output=True, text=True, check=True)
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, check=True)
+    except subprocess.CalledProcessError as e:
+        # capture_output means git's actual stdout/stderr only lives on the
+        # exception object - without printing it here, a failure like a
+        # rejected push shows only "exit status 1" in the Actions log with
+        # no way to tell what actually went wrong.
+        print(f"Command failed: {' '.join(args)}", file=sys.stderr)
+        if e.stdout:
+            print(f"--- stdout ---\n{e.stdout}", file=sys.stderr)
+        if e.stderr:
+            print(f"--- stderr ---\n{e.stderr}", file=sys.stderr)
+        raise
     return result.stdout
 
 
