@@ -27,6 +27,11 @@ resource "google_project_service" "artifactregistry" {
   disable_on_destroy = false
 }
 
+resource "google_project_service" "cloudasset" {
+  service            = "cloudasset.googleapis.com"
+  disable_on_destroy = false
+}
+
 resource "google_artifact_registry_repository" "generator_agent" {
   location      = var.region
   repository_id = "custom-org-policy-agent"
@@ -42,6 +47,18 @@ resource "google_service_account" "generator_agent" {
 resource "google_project_iam_member" "vertex_user" {
   project = var.project_id
   role    = "roles/aiplatform.user"
+  member  = "serviceAccount:${google_service_account.generator_agent.email}"
+}
+
+# For POST /impact-analysis (asset_inventory.py) - read-only visibility into
+# what already exists, scoped to this project since most accounts won't have
+# a real GCP Organization to grant org-level roles/cloudasset.viewer on. If
+# you do have Organization access and want org-wide impact analysis instead
+# of just this project, grant roles/cloudasset.viewer at the org level via
+# `gcloud organizations add-iam-policy-binding` instead of here.
+resource "google_project_iam_member" "asset_viewer" {
+  project = var.project_id
+  role    = "roles/cloudasset.viewer"
   member  = "serviceAccount:${google_service_account.generator_agent.email}"
 }
 

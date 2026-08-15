@@ -49,14 +49,22 @@ User requirement (workflow_dispatch input, or POST /generate directly)
         │                    clear error if still failing
         ▼
 scripts/generate_and_open_pr.py commits both files under
-generated-policies/<slug>/ and opens a PR — never auto-merged
+generated-policies/<slug>/, then optionally calls two more things before
+opening the PR (both additive - neither blocks the PR if unavailable):
+  - POST /impact-analysis on this same service: how many resources that
+    already EXIST would violate this policy today (service/asset_inventory.py,
+    via Cloud Asset Inventory)
+  - gcp-iac-review-agent's already-deployed service, for a second AI opinion
+                    │
+                    ▼
+         PR opened — never auto-merged
 ```
 
-`service/` — FastAPI app on Cloud Run exposing `POST /generate`. `deploy/` — Terraform that
-provisions it (Cloud Run + service account with just `roles/aiplatform.user` + Artifact
-Registry). `scripts/` — calls the deployed service and turns its response into a PR, reusing
-the git/GitHub-API pattern from `gcp-self-healing-ci-agent`. `generated-policies/` — where
-output lands; empty until the workflow runs.
+`service/` — FastAPI app on Cloud Run exposing `POST /generate` and `POST /impact-analysis`.
+`deploy/` — Terraform that provisions it (Cloud Run + service account with `roles/aiplatform.user`
+and `roles/cloudasset.viewer` + Artifact Registry). `scripts/` — calls the deployed service and
+turns its response into a PR, reusing the git/GitHub-API pattern from `gcp-self-healing-ci-agent`.
+`generated-policies/` — where output lands; empty until the workflow runs.
 
 ## Where the AI actually is (and where it isn't)
 
@@ -157,9 +165,48 @@ curl -s -X POST "<service_url>/generate" \
   -d '{"requirement": "block Compute instances with an external IP outside the sandbox folder"}'
 ```
 
+Or test `/impact-analysis` directly, once the `roles/cloudasset.viewer` grant from a redeploy
+has landed:
+
+```bash
+curl -s -X POST "<service_url>/impact-analysis" \
+  -H "X-Generate-Token: $GENERATE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"condition": "resource.settings.ipConfiguration.requireSsl == false", "action_type": "DENY", "resource_types": ["sqladmin.googleapis.com/Instance"]}'
+```
+
 Note this repo's root `variables.tf` declares `org_id` (referenced as `var.org_id` by every
 generated constraint) so `generated-policies/` is real, `terraform validate`-able Terraform on
 its own — a repo that already has its own `org_id` variable wouldn't need that root file.
+
+## Impact analysis: how many existing resources would this break
+
+Before a `DENY` policy gets enforced org-wide, the obvious question is "how many resources that
+already exist are already non-compliant" — turning it on without knowing that can immediately
+flag (or in a stricter setup, block updates to) things nobody planned to touch. `POST
+/impact-analysis` answers this with a real dry run against **Cloud Asset Inventory**, not a
+guess: it fetches every existing resource of the policy's `resource_types`, evaluates the exact
+same generated CEL condition against each one's real API representation, and counts how many
+would violate it.
+
+This deliberately isn't a second "match a resource against a policy" engine — an Asset
+Inventory entry's `resource.data` field is the same REST-API-shaped JSON that `resource.` already
+binds to in CEL, which is exactly what `cel_validate.py`'s interpreter already evaluates fixtures
+against. `service/asset_inventory.py` reuses that same interpreter (`compile_condition`/
+`evaluate_condition`) unmodified, just pointed at real data instead of Gemini's synthetic
+examples — see that module's docstring.
+
+`scripts/generate_and_open_pr.py` calls this automatically after `/generate` and folds an
+"Impact if enforced today" section into the PR — no separate configuration needed, since it's
+the same service and token as `/generate` (unlike the `iac-review-agent` composition below,
+which is a genuinely separate deployment). It degrades the same way, though: a fresh deploy
+without the `roles/cloudasset.viewer` grant, or no Organization/project access to scan, shows up
+as an entry in that section's error notes, not a blocked PR.
+
+**Scope**: defaults to `projects/<this project>` — most accounts don't have a real GCP
+Organization to grant org-level roles on (see the note in the one-time setup section). Pass a
+`scope` field in the `/impact-analysis` request body (`"organizations/<id>"` or
+`"folders/<id>"`) if you do have real Organization access and want org-wide numbers instead.
 
 ## Composing with gcp-iac-review-agent (optional)
 
@@ -207,6 +254,19 @@ rule it out:
   runs — no local fallback if it's down. It's Google's own infrastructure serving its own API
   metadata, so this is a low-risk dependency, but it's a new one this design takes on that the
   static-corpus version didn't have.
+- **`/impact-analysis` was verified against the real `google-cloud-asset` library's API shape
+  (request/response field names, and specifically the `MessageToDict(asset._pb.resource.data)`
+  pattern for pulling `resource.data` out as a plain dict — the more obvious `asset.resource.data`
+  access instead returns a proto-plus wrapper object `celpy.json_to_cel` can't use) and against
+  fake `Asset` objects covering DENY/ALLOW counting and per-resource-type failure handling — but
+  never against a real Cloud Asset Inventory response**, since building this had no live GCP
+  credentials available. The violation-counting logic is proven; whether real CAI responses match
+  the shape assumed here in every case is not.
+- **`asset_inventory.py` caps evaluation at `MAX_ASSETS_PER_TYPE` (500) per resource type** and
+  broadly catches any exception per resource type (permission errors, a type with zero assets,
+  network issues) so one bad type doesn't block reporting results for the others — real, but
+  means a genuine misconfiguration (e.g. the IAM role never got granted) surfaces as a quiet
+  entry in the PR's error notes rather than something you're forced to notice.
 - **Cost/latency**: worst case is `(MAX_RETRIES + 1) × (MAX_TOOL_CALLS + 1)` ≈ 21 Gemini calls
   for one `/generate` request if it keeps failing validation and exploring right up to budget
   each time. Fine for a demo; worth tightening (e.g. a shared exploration budget across retries

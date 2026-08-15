@@ -1,7 +1,13 @@
-"""Proves a generated CEL condition actually discriminates its own example
-fixtures, using a real CEL interpreter (cel-python) instead of trusting
-Gemini's self-report. This is the gate between "Gemini produced JSON that
-parses" and "a file gets written."
+"""CEL compile/evaluate, shared by two callers that both need to know "does
+this condition trigger on this resource": check_condition() proves a
+generated condition discriminates its own synthetic example fixtures (the
+gate between "Gemini produced JSON that parses" and "a file gets written"),
+and service/asset_inventory.py runs the identical interpreter against real
+Cloud Asset Inventory data to count how many existing resources would
+actually violate the policy. Same evaluator either way — a synthetic fixture
+and a real asset's resource.data are both just JSON shaped like the
+resource's REST API representation, which is exactly what `resource.` binds
+to in CEL.
 
 API usage verified directly against cel-python 0.5.0 (env.compile / env.program
 / program.evaluate(activation), celpy.json_to_cel, celpy.CELParseError,
@@ -21,13 +27,31 @@ class ValidationError(Exception):
     pass
 
 
-def _evaluate(program, fixture: dict, label: str) -> bool:
+def compile_condition(condition: str):
+    """Parses and compiles a CEL condition once, returning a program that
+    evaluate_condition() can run against any number of resource payloads.
+    """
+    if len(condition) > MAX_CONDITION_LENGTH:
+        raise ValidationError(
+            f"condition is {len(condition)} characters, over GCP's {MAX_CONDITION_LENGTH}-"
+            f"character limit for custom constraints. Shorten it."
+        )
+
+    env = celpy.Environment()
     try:
-        activation = {"resource": celpy.json_to_cel(fixture)}
+        ast = env.compile(condition)
+        return env.program(ast)
+    except celpy.CELParseError as e:
+        raise ValidationError(f"CEL condition failed to parse: {e}") from e
+
+
+def evaluate_condition(program, resource_data: dict, label: str = "resource") -> bool:
+    try:
+        activation = {"resource": celpy.json_to_cel(resource_data)}
         return bool(program.evaluate(activation))
     except celpy.CELEvalError as e:
         raise ValidationError(
-            f"CEL condition failed to evaluate against the {label} fixture: {e}"
+            f"CEL condition failed to evaluate against the {label}: {e}"
         ) from e
 
 
@@ -41,21 +65,10 @@ def check_condition(
     failure. Returns None (silently) if the condition and both fixtures are
     self-consistent.
     """
-    if len(condition) > MAX_CONDITION_LENGTH:
-        raise ValidationError(
-            f"condition is {len(condition)} characters, over GCP's {MAX_CONDITION_LENGTH}-"
-            f"character limit for custom constraints. Shorten it."
-        )
+    program = compile_condition(condition)
 
-    env = celpy.Environment()
-    try:
-        ast = env.compile(condition)
-        program = env.program(ast)
-    except celpy.CELParseError as e:
-        raise ValidationError(f"CEL condition failed to parse: {e}") from e
-
-    compliant_result = _evaluate(program, compliant_fixture, "compliant")
-    noncompliant_result = _evaluate(program, noncompliant_fixture, "noncompliant")
+    compliant_result = evaluate_condition(program, compliant_fixture, "compliant fixture")
+    noncompliant_result = evaluate_condition(program, noncompliant_fixture, "noncompliant fixture")
 
     # The condition is the trigger for action_type, per GCP custom constraint
     # semantics: DENY means "condition true -> request blocked", so the

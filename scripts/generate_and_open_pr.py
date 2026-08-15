@@ -19,6 +19,12 @@ into this same run sidesteps that entirely, and also avoids needing a real
 real GCP credentials this script doesn't have) - it sends the generated HCL
 directly as the review input instead.
 
+Also calls /impact-analysis on the same generator service (see get_impact())
+- a dry run via Cloud Asset Inventory showing how many resources that
+already exist would violate the policy if it were enforced today, before
+anyone decides to merge it. No separate configuration needed for this one,
+since it's the same service/token as /generate.
+
 Usage: python scripts/generate_and_open_pr.py "<requirement text>"
 """
 
@@ -66,6 +72,65 @@ def get_review(plan_text: str) -> str | None:
     except requests.RequestException as e:
         print(f"Second-opinion review unavailable, continuing without it: {e}", file=sys.stderr)
         return None
+
+
+def get_impact(agent_url: str, generate_token: str, result: dict) -> dict | None:
+    """Dry-run: how many resources that already exist would violate this
+    policy today, via Cloud Asset Inventory (service/asset_inventory.py).
+    Uses the same GENERATE_AGENT_URL/GENERATE_TOKEN already required for
+    /generate - unlike get_review(), no separate configuration needed, since
+    this hits a second endpoint on the same already-deployed service.
+    Degrades the same way as get_review() on any failure (most likely on a
+    fresh deploy: the service account not yet granted
+    roles/cloudasset.viewer, or no GCP Organization/project access to scan)
+    - prints a warning, returns None, never blocks the PR.
+    """
+    try:
+        resp = requests.post(
+            f"{agent_url}/impact-analysis",
+            headers={"X-Generate-Token": generate_token, "Content-Type": "application/json"},
+            json={
+                "condition": result["condition"],
+                "action_type": result["action_type"],
+                "resource_types": result["resource_types"],
+            },
+            timeout=120,
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except requests.RequestException as e:
+        print(f"Impact analysis unavailable, continuing without it: {e}", file=sys.stderr)
+        return None
+
+
+def format_impact_section(impact: dict) -> list[str]:
+    if impact["violating_count"] > 0:
+        shown = impact["violating_resource_names"]
+        lines = [
+            "",
+            "---",
+            "### Impact if enforced today",
+            "",
+            f"**{impact['violating_count']} of {impact['total_checked']}** existing resource(s) in "
+            f"`{impact['scope']}` would violate this policy right now:",
+            "",
+        ]
+        lines += [f"- `{name}`" for name in shown]
+        remaining = impact["violating_count"] - len(shown)
+        if remaining > 0:
+            lines.append(f"- ...and {remaining} more")
+    else:
+        lines = [
+            "",
+            "---",
+            "### Impact if enforced today",
+            "",
+            f"Checked {impact['total_checked']} existing resource(s) in `{impact['scope']}` - "
+            "none would violate this policy.",
+        ]
+    if impact["errors"]:
+        lines += ["", f"_Couldn't check some resource types: {'; '.join(impact['errors'])}_"]
+    return lines
 
 
 def slugify(constraint_name: str) -> str:
@@ -118,6 +183,7 @@ def main() -> None:
 
     git_ops.push(branch)
 
+    impact = get_impact(agent_url, generate_token, result)
     review_summary = get_review(result["constraint_hcl"])
 
     body_lines = [
@@ -136,6 +202,8 @@ def main() -> None:
         "actually matches the fixture the condition was validated against (see the "
         "comment at the top of `test_fixtures.tf`).",
     ]
+    if impact:
+        body_lines += format_impact_section(impact)
     if review_summary:
         body_lines += [
             "",

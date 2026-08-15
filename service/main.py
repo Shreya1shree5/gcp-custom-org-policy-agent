@@ -28,6 +28,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel
 
+import asset_inventory
 import cel_validate
 import gcp_schema
 
@@ -363,6 +364,7 @@ class GenerateResponse(BaseModel):
     name: str
     action_type: str
     resource_types: list[str]
+    condition: str
     constraint_hcl: str
     fixtures_hcl: str
 
@@ -379,9 +381,49 @@ def generate(req: GenerateRequest, x_generate_token: str = Header(...)):
         name=data["name"],
         action_type=data["action_type"],
         resource_types=data["resource_types"],
+        condition=data["condition"],
         constraint_hcl=render_constraint_hcl(data),
         fixtures_hcl=render_fixtures_hcl(data),
     )
+
+
+class ImpactRequest(BaseModel):
+    condition: str
+    action_type: str
+    resource_types: list[str]
+    # Defaults to this project if omitted - most callers won't have a real
+    # GCP Organization to scope to (see README), but "organizations/<id>" or
+    # "folders/<id>" both work here if you do.
+    scope: str | None = None
+
+
+class ImpactResponse(BaseModel):
+    scope: str
+    total_checked: int
+    violating_count: int
+    violating_resource_names: list[str]
+    errors: list[str]
+
+
+@app.post("/impact-analysis", response_model=ImpactResponse)
+def impact_analysis(req: ImpactRequest, x_generate_token: str = Header(...)):
+    """Dry-run: how many resources that already exist would violate this
+    policy if it were enforced today. Reuses cel_validate's interpreter
+    against real Cloud Asset Inventory data instead of Gemini's synthetic
+    fixtures - see asset_inventory.py. Requires roles/cloudasset.viewer on
+    this service's own service account (deploy/main.tf); a fresh deploy
+    without that grant will surface as an entry in the response's "errors"
+    list per resource type, not a 500 - see check_impact's docstring.
+    """
+    if x_generate_token != GENERATE_TOKEN:
+        raise HTTPException(status_code=401, detail="Invalid generate token")
+
+    scope = req.scope or f"projects/{PROJECT_ID}"
+    try:
+        result = asset_inventory.check_impact(req.condition, req.action_type, req.resource_types, scope)
+    except cel_validate.ValidationError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return ImpactResponse(**result)
 
 
 @app.get("/healthz")
